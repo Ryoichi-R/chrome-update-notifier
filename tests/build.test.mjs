@@ -161,6 +161,28 @@ test('build rejects output outside the app before writing', async () => {
     );
 });
 
+test('an all-zero manifest version blocks the build before output is created', async (t) => {
+    const fixture = join(projectRoot, 'dist', `zero-version-${randomUUID()}`);
+    t.after(() => rm(fixture, { recursive: true, force: true }));
+    await mkdir(join(fixture, 'extension'), { recursive: true });
+    await copyFile(join(projectRoot, 'build.mjs'), join(fixture, 'build.mjs'));
+    await writeFile(
+        join(fixture, 'extension', 'manifest.json'),
+        JSON.stringify({ version: '0.0.0' }),
+    );
+    const { build: isolatedBuild } = await import(
+        pathToFileURL(join(fixture, 'build.mjs')).href
+    );
+    await assert.rejects(isolatedBuild(), {
+        message:
+            'manifest.version must be a Chrome-compatible major.minor.patch.',
+    });
+    assert.deepEqual((await readdir(fixture)).sort(), [
+        'build.mjs',
+        'extension',
+    ]);
+});
+
 test('a Git-less source export never borrows an enclosing repository identity', async (t) => {
     const fixture = join(projectRoot, 'dist', `gitless-test-${randomUUID()}`);
     t.after(() => rm(fixture, { recursive: true, force: true }));

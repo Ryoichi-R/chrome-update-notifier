@@ -91,6 +91,7 @@ export async function build({
     );
     if (
         !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(manifest.version) ||
+        manifest.version === '0.0.0' ||
         manifest.version.split('.').some((part) => Number(part) > 65535)
     ) {
         throw new Error(

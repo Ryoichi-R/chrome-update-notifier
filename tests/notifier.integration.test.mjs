@@ -597,7 +597,8 @@ test('opting out keeps the last comparison as the last success', async () => {
     await send('stable');
     assert.equal(browser.storage.lastSuccess.status, 'OUTDATED');
     assert.equal(fetchFn.calls.length, 2);
-    assert.equal(browser.notifications.length, 1);
+    assert.equal(browser.notifications.length, 0);
+    assert.equal(browser.calls.notificationsCreate, 1);
 });
 
 test('the manifest keeps the planned permissions', () => {
@@ -1015,4 +1016,114 @@ test('opting out clears pending retries even if the local version or platform is
         assert.equal(browser.storage.retryCount, 0);
     }
     assert.equal(fetchFn.calls.length, 0);
+});
+
+test('retry scheduling and cancellation survive a failing toolbar update', async () => {
+    const { chrome, browser, deps, fetchFn } = setup({
+        respond: new Error('offline'),
+    });
+    chrome.action.setTitle = async () => {
+        throw new Error('toolbar unavailable');
+    };
+    const notifier = createNotifier(deps);
+    await assert.rejects(notifier.check(), /toolbar unavailable/);
+    assert.equal(browser.storage.lastAttempt.status, 'ERROR');
+    assert.equal(browser.alarms.get(RETRY_ALARM_NAME)?.delayInMinutes, 5);
+    fetchFn.respond = jsonResponse(measured);
+    await assert.rejects(notifier.check(), /toolbar unavailable/);
+    assert.equal(browser.alarms.has(RETRY_ALARM_NAME), false);
+    assert.equal(browser.storage.retryCount, 0);
+});
+
+for (const outcome of ['updated', 'opt-out', 'no reference', 'new reference']) {
+    test(`obsolete notifications and delayed clicks are discarded after ${outcome}`, async () => {
+        const { chrome, browser, deps, nav, fetchFn } = setup();
+        const { notifier, ready } = installNotifier(deps);
+        await ready;
+        const oldId = browser.notifications[0].id;
+        browser.notifications.push({ id: 'unrelated' });
+        if (outcome === 'opt-out')
+            await notifier.setChannelConfirmation('unsupported');
+        else {
+            if (outcome === 'updated') nav.version = '155.0.8059.40';
+            if (outcome === 'no reference')
+                fetchFn.respond = jsonResponse(releases());
+            if (outcome === 'new reference')
+                fetchFn.respond = jsonResponse(releases(['156.0.0.1', 1]));
+            await notifier.check();
+        }
+        const remaining = browser.notifications.map(({ id }) => id).sort();
+        const expected =
+            outcome === 'new reference'
+                ? ['outdated:mac_arm64:156.0.0.1', 'unrelated']
+                : ['unrelated'];
+        assert.deepEqual(remaining, expected);
+        const before = browser.tabs.length;
+        chrome.notifications.onClicked.fire(oldId);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(browser.tabs.length, before);
+    });
+}
+
+test('an opted-out relaunch refreshes the installed version without a fetch or notification', async () => {
+    const { browser, deps, fetchFn, nav } = setup();
+    await createNotifier(deps).setChannelConfirmation('unsupported');
+    nav.version = '156.0.0.1';
+    await installNotifier(deps).ready;
+    assert.equal(browser.storage.lastAttempt.local, nav.version);
+    assert.equal(browser.storage.lastAttempt.status, 'UNSUPPORTED');
+    assert.equal(fetchFn.calls.length, 0);
+    assert.equal(browser.notifications.length, 0);
+    assert.equal(browser.tabs.length, 0);
+});
+
+test('a first check with no reference is fresh at startup but records no successful comparison', async () => {
+    const { browser, deps, fetchFn } = setup({
+        respond: jsonResponse(releases()),
+    });
+    await createNotifier(deps).check();
+    await createNotifier(deps).startup();
+    assert.equal(browser.storage.lastSuccess, null);
+    assert.equal(fetchFn.calls.length, 1);
+});
+
+test('an unreadable local version does not dismiss a still relevant notification', async () => {
+    const { browser, deps } = setup();
+    await createNotifier(deps).check();
+    const id = browser.notifications[0].id;
+    await createNotifier({ ...deps, nav: {} }).check();
+    assert.equal(browser.badge.text, '?');
+    assert.equal(browser.notifications[0]?.id, id);
+    await createNotifier(deps).check();
+    assert.equal(browser.notifications[0]?.id, id);
+    assert.equal(browser.calls.notificationsCreate, 1);
+});
+
+test('startup clears obsolete notifications left by older builds without fetching', async () => {
+    const { browser, deps, fetchFn } = setup({ local: '155.0.8059.40' });
+    await createNotifier(deps).check();
+    browser.notifications.push({ id: 'outdated:mac_arm64:155.0.8059.40' });
+    await installNotifier(deps).ready;
+    assert.deepEqual(browser.notifications, []);
+    assert.equal(fetchFn.calls.length, 1);
+});
+
+test('notification cleanup errors do not block a new alert or the retry alarm', async (t) => {
+    t.mock.method(console, 'warn', () => {});
+    const { chrome, browser, deps, fetchFn } = setup();
+    chrome.notifications.getAll = (done) => {
+        chrome.runtime.lastError = { message: 'notifications unavailable' };
+        try {
+            done();
+        } finally {
+            delete chrome.runtime.lastError;
+        }
+    };
+    const notifier = createNotifier(deps);
+    await notifier.check();
+    assert.equal(browser.notifications.length, 1);
+    assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+    fetchFn.respond = new Error('offline');
+    await notifier.check();
+    assert.equal(browser.alarms.get(RETRY_ALARM_NAME).delayInMinutes, 5);
 });

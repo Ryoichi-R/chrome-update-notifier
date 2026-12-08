@@ -50,12 +50,20 @@ byId('copy-info').addEventListener('click', async () => {
 });
 
 async function render() {
-    const { lastAttempt, lastSuccess, channelConfirmation } =
-        await chrome.storage.local.get([
+    let stored;
+    try {
+        stored = await chrome.storage.local.get([
             'lastAttempt',
             'lastSuccess',
             'channelConfirmation',
         ]);
+    } catch {
+        byId('summary').classList.toggle('outdated', false);
+        byId('summary').textContent =
+            '確認結果を読み込めませんでした。もう一度お試しください。';
+        return;
+    }
+    const { lastAttempt, lastSuccess, channelConfirmation } = stored;
     const view = describeState({
         lastAttempt,
         lastSuccess,
@@ -86,6 +94,7 @@ async function requestCheck(button, message) {
     } catch (error) {
         console.warn('check request failed', error);
         await render();
+        byId('summary').classList.toggle('outdated', false);
         byId('summary').textContent =
             '確認を開始できませんでした。もう一度お試しください。';
         return;

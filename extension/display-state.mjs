@@ -22,6 +22,12 @@ export function notificationKey(platform, reference) {
     return `outdated:${platform}:${reference}`;
 }
 
+function comparison(record) {
+    return record?.status === 'OUTDATED' || record?.status === 'UP_TO_DATE'
+        ? record
+        : null;
+}
+
 export function errorLabel(errorKind) {
     return ERROR_LABELS[errorKind] ?? ERROR_LABELS.UNEXPECTED;
 }
@@ -82,13 +88,18 @@ function errorDisplay(attempt, lastSuccess, now) {
     const failed = `確認に失敗しました（${errorLabel(attempt.errorKind)}）`;
     const local = parseVersion(attempt.local);
     if (
-        lastSuccess?.status === 'OUTDATED' &&
+        lastSuccess &&
+        !lastSuccess.referenceUnavailable &&
         attempt.platform === lastSuccess.platform &&
         local
     ) {
         if (attempt.local === lastSuccess.local) {
             const age = now.getTime() - Date.parse(lastSuccess.at);
-            if (age >= 0 && age <= STALE_OUTDATED_MS) {
+            if (
+                lastSuccess.status === 'OUTDATED' &&
+                age >= 0 &&
+                age <= STALE_OUTDATED_MS
+            ) {
                 return {
                     badge: RED_BADGE,
                     title: '前回の確認では更新対象（今回は確認失敗）',
@@ -119,13 +130,15 @@ export function decideDisplay({
     autoOpenedKey = null,
     now = new Date(),
 }) {
+    // Older versions also stored NO_REFERENCE and UNSUPPORTED as successes.
+    lastSuccess = comparison(lastSuccess);
     if (attempt.status === 'ERROR') {
         return {
             ...errorDisplay(attempt, lastSuccess, now),
             notification: null,
             autoOpen: null,
             lastAttempt: attempt,
-            lastSuccess: lastSuccess ?? null,
+            lastSuccess,
         };
     }
     let notification = null;
@@ -144,34 +157,58 @@ export function decideDisplay({
             };
         }
     }
-    // lastSuccess is the last finished comparison. An UNSUPPORTED result
-    // compared nothing and keeps the earlier one.
+    // Keep the historical comparison, but retire its baseline if the API
+    // no longer offers a qualifying version for that platform.
+    if (
+        attempt.status === 'NO_REFERENCE' &&
+        lastSuccess &&
+        lastSuccess.platform === attempt.platform
+    ) {
+        lastSuccess = { ...lastSuccess, referenceUnavailable: true };
+    }
     return {
         ...successDisplay(attempt),
         notification,
         autoOpen,
         lastAttempt: attempt,
-        lastSuccess:
-            attempt.status === 'UNSUPPORTED' ? (lastSuccess ?? null) : attempt,
+        lastSuccess: comparison(attempt) ?? lastSuccess,
     };
 }
 
 // Text for the popup. formatTime turns an ISO string into display text.
+function attemptLabel(attempt) {
+    switch (attempt.status) {
+        case 'ERROR':
+            return `失敗: ${errorLabel(attempt.errorKind)}`;
+        case 'UNSUPPORTED':
+            return unsupportedLabel(attempt.reason);
+        case 'NO_REFERENCE':
+            return '比較基準版が見つからず比較できませんでした';
+        default:
+            return '成功';
+    }
+}
+
 export function describeState({
     lastAttempt = null,
     lastSuccess = null,
     now = new Date(),
     formatTime,
 }) {
+    lastSuccess = comparison(lastSuccess);
     const format = (iso) => (iso ? formatTime(iso) : '未記録');
     const unsupported = lastAttempt?.status === 'UNSUPPORTED';
-    const attemptText = !lastAttempt
-        ? '未確認'
-        : lastAttempt.status === 'ERROR'
-          ? `${format(lastAttempt.at)} 失敗: ${errorLabel(lastAttempt.errorKind)}`
-          : unsupported
-            ? `${format(lastAttempt.at)} ${unsupportedLabel(lastAttempt.reason)}`
-            : `${format(lastAttempt.at)} 成功`;
+    const noReference = lastAttempt?.status === 'NO_REFERENCE';
+    let reference = '不明';
+    if (unsupported) reference = '比較していません';
+    else if (
+        !noReference &&
+        lastAttempt?.platform &&
+        lastAttempt.platform === lastSuccess?.platform &&
+        !lastSuccess.referenceUnavailable
+    ) {
+        reference = lastSuccess.reference ?? '不明';
+    }
     const summary = lastAttempt
         ? decideDisplay({
               attempt: lastAttempt,
@@ -183,14 +220,11 @@ export function describeState({
     return {
         summary: summary.title,
         outdated: summary.badge.text === '!',
-        local: lastAttempt?.local ?? lastSuccess?.local ?? '不明',
-        reference: unsupported
-            ? '比較していません'
-            : lastAttempt?.platform &&
-                lastAttempt.platform !== lastSuccess?.platform
-              ? '不明'
-              : (lastSuccess?.reference ?? '不明'),
+        local: lastAttempt?.local ?? '不明',
+        reference,
         lastSuccessAt: format(lastSuccess?.at),
-        lastAttempt: attemptText,
+        lastAttempt: lastAttempt
+            ? `${format(lastAttempt.at)} ${attemptLabel(lastAttempt)}`
+            : '未確認',
     };
 }

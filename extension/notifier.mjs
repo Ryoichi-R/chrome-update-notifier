@@ -1,5 +1,9 @@
 import { runCheck } from './checker.mjs';
-import { decideDisplay } from './display-state.mjs';
+import {
+    decideDisplay,
+    notificationKey,
+    STALE_OUTDATED_MS,
+} from './display-state.mjs';
 import {
     CHANNEL_SETTINGS,
     getLocalChromeVersion,
@@ -58,6 +62,58 @@ export function createNotifier({
         });
     }
 
+    // Notification promises are unavailable on Chrome 106. Read lastError
+    // inside the callback for each operation, including cleanup.
+    function notificationCall(invoke) {
+        return new Promise((resolve, reject) => {
+            invoke((value) => {
+                const error = chrome.runtime.lastError;
+                if (error) reject(new Error(error.message));
+                else resolve(value);
+            });
+        });
+    }
+
+    function activeNotificationId({ lastAttempt, lastSuccess, badge }) {
+        if (
+            lastSuccess?.status !== 'OUTDATED' ||
+            lastSuccess.referenceUnavailable
+        )
+            return null;
+        if (badge.text !== '!') {
+            // Failure to read the local version cannot resolve a recent alert.
+            // Keep it until a check establishes the version or it expires.
+            const age = clock().getTime() - Date.parse(lastSuccess.at);
+            const unknownLocal =
+                lastAttempt.status === 'ERROR' &&
+                !lastAttempt.local &&
+                (!lastAttempt.platform ||
+                    lastAttempt.platform === lastSuccess.platform);
+            if (!unknownLocal || !(age >= 0 && age <= STALE_OUTDATED_MS))
+                return null;
+        }
+        return notificationKey(lastSuccess.platform, lastSuccess.reference);
+    }
+
+    function clearNotification(id) {
+        return notificationCall((done) => chrome.notifications.clear(id, done));
+    }
+
+    async function clearObsoleteNotifications(decision) {
+        try {
+            const keep = activeNotificationId(decision);
+            const active = await notificationCall((done) =>
+                chrome.notifications.getAll(done),
+            );
+            const obsolete = Object.keys(active).filter(
+                (id) => id.startsWith('outdated:') && id !== keep,
+            );
+            await Promise.all(obsolete.map(clearNotification));
+        } catch {
+            console.warn('clearing obsolete notifications failed');
+        }
+    }
+
     async function notify(notification) {
         try {
             const options = {
@@ -67,17 +123,10 @@ export function createNotifier({
                 message: notification.message,
                 priority: 0,
             };
-            // Promise support starts at Chrome 116. The callback form also
-            // works on the declared minimum (106); lastError is valid only
-            // inside this callback.
-            await new Promise((resolve, reject) => {
-                chrome.notifications.create(notification.id, options, (id) => {
-                    const error = chrome.runtime.lastError;
-                    if (error) reject(new Error(error.message));
-                    else if (!id) reject(new Error('notification id missing'));
-                    else resolve(id);
-                });
-            });
+            const id = await notificationCall((done) =>
+                chrome.notifications.create(notification.id, options, done),
+            );
+            if (!id) throw new Error('notification id missing');
         } catch (error) {
             // Not stored as notified, so the next check tries again.
             console.warn('notification failed', error);
@@ -149,8 +198,9 @@ export function createNotifier({
             lastAttempt: decision.lastAttempt,
             lastSuccess: decision.lastSuccess,
         });
-        await applyDisplay(decision);
         await scheduleRetry(attempt.status === 'ERROR');
+        await clearObsoleteNotifications(decision);
+        await applyDisplay(decision);
         if (decision.notification) await notify(decision.notification);
         if (decision.autoOpen) await autoOpenUpdatePage(decision.autoOpen);
         return decision.lastAttempt;
@@ -201,14 +251,13 @@ export function createNotifier({
     async function performRestore() {
         const stored = await chrome.storage.local.get(STORAGE_KEYS);
         if (!stored.lastAttempt) return;
-        await applyDisplay(
-            decideDisplay({
-                attempt: stored.lastAttempt,
-                lastSuccess: stored.lastSuccess ?? null,
-                notifiedKey: stored.notifiedKey ?? null,
-                now: clock(),
-            }),
-        );
+        const decision = decideDisplay({
+            attempt: stored.lastAttempt,
+            lastSuccess: stored.lastSuccess ?? null,
+            now: clock(),
+        });
+        await clearObsoleteNotifications(decision);
+        await applyDisplay(decision);
     }
 
     function restoreDisplay() {
@@ -255,7 +304,11 @@ export function createNotifier({
                 'lastSuccess',
                 'channelConfirmation',
             ]);
-        const at = Date.parse(lastSuccess?.at);
+        const at = Date.parse(
+            lastAttempt?.status === 'NO_REFERENCE'
+                ? lastAttempt.at
+                : lastSuccess?.at,
+        );
         const fresh =
             Number.isFinite(at) && clock().getTime() - at < STARTUP_STALE_MS;
         const sameChannel =
@@ -263,21 +316,18 @@ export function createNotifier({
             normalizeChannel(channelConfirmation);
         const failed = lastAttempt?.status === 'ERROR';
         if (!sameChannel || failed) return true;
-        if (
+        const channelExcluded =
             lastAttempt.reason === 'CHANNEL' ||
-            lastAttempt.reason === 'CHANNEL_INVALID'
-        ) {
-            return false;
-        }
-        if (!fresh) return true;
+            lastAttempt.reason === 'CHANNEL_INVALID';
+        if (!channelExcluded && !fresh) return true;
         const platform = resolvePlatform(await getPlatformInfo());
-        if (
-            platform.status !== 'OK' ||
-            platform.platform !== lastAttempt.platform
-        )
-            return true;
+        if (platform.status !== 'OK')
+            return !channelExcluded || lastAttempt.platform !== null;
+        if (platform.platform !== lastAttempt.platform) return true;
         const local = await getLocalChromeVersion(nav);
-        return local.status !== 'OK' || local.version !== lastAttempt.local;
+        if (local.status !== 'OK')
+            return !channelExcluded || lastAttempt.local !== null;
+        return local.version !== lastAttempt.local;
     }
 
     // Decide inside the same queue as restoration and settings. A check queued
@@ -316,6 +366,30 @@ export function createNotifier({
         return chrome.tabs.create({ url: UPDATE_PAGE_URL });
     }
 
+    function handleNotificationClick(id) {
+        return serialize(async () => {
+            const { lastAttempt, lastSuccess, channelConfirmation } =
+                await chrome.storage.local.get([
+                    'lastAttempt',
+                    'lastSuccess',
+                    'channelConfirmation',
+                ]);
+            if (
+                lastAttempt &&
+                normalizeChannel(channelConfirmation) === 'stable'
+            ) {
+                const decision = decideDisplay({
+                    attempt: lastAttempt,
+                    lastSuccess,
+                    now: clock(),
+                });
+                if (id === activeNotificationId(decision))
+                    await openUpdatePage();
+            }
+            await clearNotification(id);
+        });
+    }
+
     return {
         check,
         restoreDisplay,
@@ -323,6 +397,7 @@ export function createNotifier({
         checkIfNeeded,
         startup,
         openUpdatePage,
+        handleNotificationClick,
         setChannelConfirmation,
     };
 }
@@ -350,13 +425,9 @@ export function installNotifier(deps) {
     });
     chrome.notifications.onClicked.addListener((notificationId) => {
         if (!notificationId.startsWith('outdated:')) return;
-        notifier
-            .openUpdatePage()
-            .catch((error) => console.warn('update page failed', error));
-        chrome.notifications.clear(notificationId, () => {
-            const error = chrome.runtime.lastError;
-            if (error) console.warn('notification clear failed', error.message);
-        });
+        startOnce()
+            .then(() => notifier.handleNotificationClick(notificationId))
+            .catch(() => console.warn('handling notification click failed'));
     });
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (sender?.id !== chrome.runtime.id) return false;

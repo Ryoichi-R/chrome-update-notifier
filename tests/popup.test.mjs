@@ -222,6 +222,28 @@ test('saving sends the selected channel to the background worker', async (t) => 
     assert.equal(elements['save-channel'].disabled, false);
 });
 
+test('a failed check shows an error even when stored state cannot be read', async (t) => {
+    t.mock.method(console, 'warn', () => {});
+    const { chrome, elements } = await openPopup(t, createBrowserState());
+    chrome.storage.local.get = async () => {
+        throw new Error('storage unavailable');
+    };
+    chrome.runtime.sendMessage = async () => ({ ok: false });
+    elements['check-now'].listeners.click();
+    await settle();
+    assert.equal(
+        elements.summary.textContent,
+        '確認を開始できませんでした。もう一度お試しください。',
+    );
+    assert.equal(elements['check-now'].disabled, false);
+    chrome.storage.onChanged.fire({ lastAttempt: {} }, 'local');
+    await settle();
+    assert.equal(
+        elements.summary.textContent,
+        '確認結果を読み込めませんでした。もう一度お試しください。',
+    );
+});
+
 test('a popup remains usable after copy/check failures: retry, save settings and open Chrome settings', async (t) => {
     const browser = createBrowserState();
     const { chrome, elements } = await openPopup(t, browser, {

@@ -135,11 +135,14 @@ test('a comparison replaces lastSuccess, an unsupported result or a failure keep
         up,
     );
     const noReference = result('NO_REFERENCE', { reference: null });
-    assert.equal(
-        decideDisplay({ attempt: noReference, lastSuccess: outdated, now })
-            .lastSuccess,
-        noReference,
-    );
+    const history = decideDisplay({
+        attempt: noReference,
+        lastSuccess: outdated,
+        now,
+    }).lastSuccess;
+    assert.equal(history.at, outdated.at);
+    assert.equal(history.reference, outdated.reference);
+    assert.equal(history.status, 'OUTDATED');
     for (const reason of ['CHANNEL', 'CHANNEL_INVALID', 'OS']) {
         const unsupported = result('UNSUPPORTED', { reference: null, reason });
         const kept = decideDisplay({
@@ -329,4 +332,60 @@ test('an offline attempt on another platform cannot display the old reference', 
     });
     assert.equal(view.reference, '不明');
     assert.equal(view.outdated, false);
+});
+
+test('an offline upgrade clears the badge after a previous up-to-date comparison', () => {
+    const lastSuccess = result('UP_TO_DATE', { local: '155.0.8059.40' });
+    const attempt = failure({ local: '156.0.0.1' });
+    assert.equal(decideDisplay({ attempt, lastSuccess, now }).badge.text, '');
+    assert.equal(
+        decideDisplay({
+            attempt: { ...attempt, platform: 'win64' },
+            lastSuccess,
+            now,
+        }).badge.text,
+        '?',
+    );
+});
+
+test('an unreadable current version is unknown even with a previous comparison', () => {
+    const view = describeState({
+        lastAttempt: failure({ local: null, errorKind: 'LOCAL_VERSION' }),
+        lastSuccess: outdated,
+        now,
+        formatTime: (iso) => iso,
+    });
+    assert.equal(view.local, '不明');
+    assert.equal(view.lastSuccessAt, outdated.at);
+});
+
+test('no reference keeps comparison history and never revives a withdrawn baseline offline', () => {
+    const lastSuccess = { ...outdated, at: daysAgo(1) };
+    const attempt = result('NO_REFERENCE', { reference: null });
+    const history = decideDisplay({ attempt, lastSuccess, now }).lastSuccess;
+    const view = describeState({
+        lastAttempt: attempt,
+        lastSuccess: history,
+        now,
+        formatTime: (iso) => iso,
+    });
+    assert.equal(view.lastSuccessAt, lastSuccess.at);
+    assert.equal(
+        view.lastAttempt,
+        `${attempt.at} 比較基準版が見つからず比較できませんでした`,
+    );
+    assert.equal(view.reference, '不明');
+    assert.equal(
+        decideDisplay({ attempt: failure(), lastSuccess: history, now }).badge
+            .text,
+        '?',
+    );
+    const legacy = describeState({
+        lastAttempt: failure(),
+        lastSuccess: attempt,
+        now,
+        formatTime: (iso) => iso,
+    });
+    assert.equal(legacy.lastSuccessAt, '未記録');
+    assert.equal(legacy.reference, '不明');
 });

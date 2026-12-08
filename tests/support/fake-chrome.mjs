@@ -103,6 +103,10 @@ export function createFakeChrome({
             },
         },
         notifications: {
+            getAll(callback) {
+                const ids = browser.notifications.map(({ id }) => [id, true]);
+                queueMicrotask(() => callback(Object.fromEntries(ids)));
+            },
             create(id, options, callback) {
                 browser.calls.notificationsCreate++;
                 queueMicrotask(() => {
