@@ -161,6 +161,48 @@ test('build rejects output outside the app before writing', async () => {
     );
 });
 
+// Windows paths are case-insensitive: build.mjs started through a drive
+// letter or folder typed in another case is still this project.
+const swapCase = (path) =>
+    [...path]
+        .map((char) =>
+            char === char.toUpperCase()
+                ? char.toLowerCase()
+                : char.toUpperCase(),
+        )
+        .join('');
+
+test(
+    'a differently cased Windows path keeps provenance and the output guard',
+    { skip: process.platform !== 'win32' && 'Windows paths only' },
+    async (t) => {
+        const swappedRoot = swapCase(projectRoot);
+        const { build: swappedBuild, collectBuildInfo: swappedCollect } =
+            await import(pathToFileURL(join(swappedRoot, 'build.mjs')).href);
+        assert.deepEqual(swappedCollect({ now }), collectBuildInfo({ now }));
+
+        const name = `case-test-${randomUUID()}`;
+        t.after(() =>
+            rm(join(projectRoot, 'dist', name), {
+                recursive: true,
+                force: true,
+            }),
+        );
+        const runGit = (args) => (args[0] === 'log' ? 'abcdef1' : '');
+        // The module root is swapped; the output root uses the real case.
+        const result = await swappedBuild({
+            now,
+            runGit,
+            outputRoot: join(projectRoot, 'dist', name),
+        });
+        assert.equal(result.buildInfo.sourceCommit, 'abcdef1');
+        await assert.rejects(
+            swappedBuild({ now, runGit, outputRoot: dirname(projectRoot) }),
+            /inside the app/,
+        );
+    },
+);
+
 test('an all-zero manifest version blocks the build before output is created', async (t) => {
     const fixture = join(projectRoot, 'dist', `zero-version-${randomUUID()}`);
     t.after(() => rm(fixture, { recursive: true, force: true }));

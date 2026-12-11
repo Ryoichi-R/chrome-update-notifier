@@ -10,6 +10,7 @@ import {
     normalizeChannel,
     resolvePlatform,
 } from './environment.mjs';
+import { compareVersions, parseVersion } from './version-compare.mjs';
 
 export const ALARM_NAME = 'check';
 export const CHECK_PERIOD_MINUTES = 360;
@@ -366,6 +367,23 @@ export function createNotifier({
         return chrome.tabs.create({ url: UPDATE_PAGE_URL });
     }
 
+    // True only when the running Chrome is known to be at or above the
+    // reference; an unreadable version keeps the alert actionable.
+    async function reachedReference(reference) {
+        const parsedReference = parseVersion(reference);
+        const local = await getLocalChromeVersion(nav);
+        const parsedLocal =
+            local.status === 'OK' && parseVersion(local.version);
+        return Boolean(
+            parsedReference &&
+                parsedLocal &&
+                compareVersions(parsedLocal, parsedReference) >= 0,
+        );
+    }
+
+    // Decided from the stored result and the local version, without waiting
+    // for a network check: a click that wakes the worker must not wait for
+    // the startup fetch (up to its timeout) before the page opens.
     function handleNotificationClick(id) {
         return serialize(async () => {
             const { lastAttempt, lastSuccess, channelConfirmation } =
@@ -383,7 +401,10 @@ export function createNotifier({
                     lastSuccess,
                     now: clock(),
                 });
-                if (id === activeNotificationId(decision))
+                if (
+                    id === activeNotificationId(decision) &&
+                    !(await reachedReference(decision.lastSuccess.reference))
+                )
                     await openUpdatePage();
             }
             await clearNotification(id);
@@ -425,8 +446,11 @@ export function installNotifier(deps) {
     });
     chrome.notifications.onClicked.addListener((notificationId) => {
         if (!notificationId.startsWith('outdated:')) return;
-        startOnce()
-            .then(() => notifier.handleNotificationClick(notificationId))
+        // Startup has already queued its restoration and decision, so the
+        // click runs after them but before any startup network check.
+        startOnce();
+        notifier
+            .handleNotificationClick(notificationId)
             .catch(() => console.warn('handling notification click failed'));
     });
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {

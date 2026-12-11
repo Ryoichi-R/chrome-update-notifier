@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const projectRoot = dirname(fileURLToPath(import.meta.url));
@@ -35,7 +35,9 @@ function runProjectGit(args) {
         ['rev-parse', '--show-toplevel'],
         options,
     ).trim();
-    if (resolve(gitRoot) !== projectRoot) {
+    // path.relative follows the platform's case rules, so a Windows drive
+    // letter or folder spelled in another case still names the same root.
+    if (relative(resolve(gitRoot), projectRoot) !== '') {
         throw new Error('No app-local Git repository.');
     }
     return execFileSync('git', args, options);
@@ -68,13 +70,15 @@ export function collectBuildInfo({
     return { sourceCommit, dirty, builtAt: now.toISOString() };
 }
 
+// path.relative compares by the platform's case rules and returns an absolute
+// path for another Windows drive, so only a plain descendant passes.
 function guardOutput(path) {
     const within = relative(projectRoot, resolve(path));
     if (
         !within ||
         within === '..' ||
         within.startsWith(`..${sep}`) ||
-        resolve(path) !== join(projectRoot, within)
+        isAbsolute(within)
     ) {
         throw new Error('Build output must be inside the app project.');
     }

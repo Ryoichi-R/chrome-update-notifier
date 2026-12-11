@@ -557,6 +557,82 @@ test('clicking the notification opens the update page and clears it', async () =
     assert.deepEqual(browser.notifications, []);
 });
 
+test('a click that wakes the worker opens the page before the startup fetch finishes', async () => {
+    const first = setup();
+    await installNotifier(first.deps).ready;
+    const id = first.browser.notifications[0].id;
+    assert.deepEqual(first.browser.tabs, [UPDATE_PAGE_URL]);
+
+    // A day later the last success is stale, so startup fetches again; the
+    // request is held open to stand for a slow network.
+    const second = setup({
+        browser: first.browser,
+        clockAt: new Date(start.getTime() + 25 * HOUR),
+    });
+    let release;
+    second.fetchFn.gate = new Promise((resolve) => {
+        release = resolve;
+    });
+    const { ready } = installNotifier({
+        ...second.deps,
+        timeoutMs: 60000,
+    });
+    second.chrome.notifications.onClicked.fire(id);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(second.fetchFn.calls.length, 1);
+    assert.deepEqual(first.browser.tabs, [UPDATE_PAGE_URL, UPDATE_PAGE_URL]);
+    assert.deepEqual(first.browser.notifications, []);
+
+    release();
+    await ready;
+    // The same reference was already opened and notified: nothing repeats.
+    assert.deepEqual(first.browser.tabs, [UPDATE_PAGE_URL, UPDATE_PAGE_URL]);
+    assert.equal(first.browser.calls.notificationsCreate, 1);
+});
+
+test('a click after Chrome reached the reference clears without opening the page', async () => {
+    const first = setup();
+    await installNotifier(first.deps).ready;
+    const id = first.browser.notifications[0].id;
+
+    // Updated and relaunched; the startup check cannot reach the network.
+    const second = setup({
+        browser: first.browser,
+        local: '155.0.8059.40',
+        respond: new TypeError('offline'),
+        clockAt: new Date(start.getTime() + HOUR),
+    });
+    const { ready } = installNotifier(second.deps);
+    second.chrome.notifications.onClicked.fire(id);
+    await ready;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(first.browser.tabs, [UPDATE_PAGE_URL]);
+    assert.deepEqual(first.browser.notifications, []);
+});
+
+test('an offline relaunch still below the reference keeps the red badge and notification', async () => {
+    const { browser, fetchFn, clock, nav, deps } = setup();
+    const notifier = createNotifier(deps);
+    await notifier.check();
+    const id = browser.notifications[0].id;
+
+    nav.version = '154.0.8037.100';
+    fetchFn.respond = new TypeError('offline');
+    clock.now = new Date(start.getTime() + HOUR);
+    await notifier.check();
+    assert.equal(browser.badge.text, '!');
+    assert.ok(
+        browser.badge.title.includes('より古いままです（今回は確認失敗）'),
+    );
+    assert.equal(browser.notifications[0]?.id, id);
+    assert.equal(browser.calls.notificationsCreate, 1);
+    assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+
+    // The notification still opens the update page.
+    await notifier.handleNotificationClick(id);
+    assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL, UPDATE_PAGE_URL]);
+});
+
 test('an unsupported platform shows no badge and does not fetch', async () => {
     const browser = createBrowserState();
     const chrome = createFakeChrome({

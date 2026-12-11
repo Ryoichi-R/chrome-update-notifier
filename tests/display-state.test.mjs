@@ -227,8 +227,31 @@ test('a changed local version is compared with the last reference offline', () =
         lastSuccess: outdated,
         now,
     });
-    assert.equal(stillOlder.badge.text, '?');
+    // Still below the reference that made it outdated: keep the alert.
+    assert.equal(stillOlder.badge.text, '!');
+    assert.match(
+        stillOlder.title,
+        /154\.0\.8037\.100 は前回の比較基準版 155\.0\.8059\.40 より古いまま/,
+    );
+    assert.equal(stillOlder.notification, null);
+    assert.equal(stillOlder.autoOpen, null);
     const old = { ...outdated, at: daysAgo(30) };
+    assert.equal(
+        decideDisplay({
+            attempt: failure({ local: '154.0.8037.100' }),
+            lastSuccess: old,
+            now,
+        }).badge.text,
+        '?',
+    );
+    assert.equal(
+        decideDisplay({
+            attempt: failure({ local: '154.0.8037.100' }),
+            lastSuccess: result('UP_TO_DATE'),
+            now,
+        }).badge.text,
+        '?',
+    );
     assert.equal(
         decideDisplay({
             attempt: failure({ local: '156.0.0.1' }),

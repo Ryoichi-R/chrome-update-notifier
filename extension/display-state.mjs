@@ -81,9 +81,10 @@ function successDisplay(result) {
 }
 
 // A failed check keeps a known "outdated" result only while it still applies:
-// the last success was OUTDATED, the local version has not changed, and it is
-// no older than seven days. A changed local version is compared again with
-// the last known reference without network access.
+// the last success was OUTDATED, it is no older than seven days, and the local
+// version is unchanged or still older than that reference. A changed local
+// version is compared again with the last known reference without network
+// access.
 function errorDisplay(attempt, lastSuccess, now) {
     const failed = `確認に失敗しました（${errorLabel(attempt.errorKind)}）`;
     const local = parseVersion(attempt.local);
@@ -93,13 +94,13 @@ function errorDisplay(attempt, lastSuccess, now) {
         attempt.platform === lastSuccess.platform &&
         local
     ) {
+        const age = now.getTime() - Date.parse(lastSuccess.at);
+        const recentOutdated =
+            lastSuccess.status === 'OUTDATED' &&
+            age >= 0 &&
+            age <= STALE_OUTDATED_MS;
         if (attempt.local === lastSuccess.local) {
-            const age = now.getTime() - Date.parse(lastSuccess.at);
-            if (
-                lastSuccess.status === 'OUTDATED' &&
-                age >= 0 &&
-                age <= STALE_OUTDATED_MS
-            ) {
+            if (recentOutdated) {
                 return {
                     badge: RED_BADGE,
                     title: '前回の確認では更新対象（今回は確認失敗）',
@@ -111,6 +112,13 @@ function errorDisplay(attempt, lastSuccess, now) {
                 return {
                     badge: NO_BADGE,
                     title: `Chrome ${attempt.local} は前回の比較基準版 ${lastSuccess.reference} 以上です（今回は確認失敗）`,
+                };
+            }
+            // Updated, but still below the reference that made it outdated.
+            if (reference && recentOutdated) {
+                return {
+                    badge: RED_BADGE,
+                    title: `Chrome ${attempt.local} は前回の比較基準版 ${lastSuccess.reference} より古いままです（今回は確認失敗）`,
                 };
             }
         }
