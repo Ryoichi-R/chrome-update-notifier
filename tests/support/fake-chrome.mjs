@@ -28,6 +28,7 @@ export function createBrowserState({ channelConfirmation } = {}) {
         badge: { text: '', color: null, title: '' },
         notifications: [],
         tabs: [],
+        tabCreateCalls: [],
         calls: { alarmsCreate: 0, notificationsCreate: 0 },
     };
 }
@@ -140,7 +141,10 @@ export function createFakeChrome({
             onClicked: createEvent(),
         },
         tabs: {
-            async create({ url }) {
+            // Like Chrome, a tab is selected unless active is false. Every call
+            // is recorded; browser.tabs keeps only the tabs that opened.
+            async create({ url, active = true }) {
+                browser.tabCreateCalls.push({ url, active });
                 if (fake.failTabs) throw new Error('tab creation failed');
                 browser.tabs.push(url);
                 return { id: browser.tabs.length };

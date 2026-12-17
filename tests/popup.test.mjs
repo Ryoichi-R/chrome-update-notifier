@@ -6,13 +6,30 @@ import { build } from '../build.mjs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
-import { rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import {
     createBrowserState,
     createFakeChrome,
 } from './support/fake-chrome.mjs';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('popup explains automatic background tabs and manual foreground tabs', async () => {
+    const html = await readFile(
+        new URL('../extension/popup.html', import.meta.url),
+        'utf8',
+    );
+    const text = html.replace(new RegExp('\\s+', 'g'), '');
+    for (const [phrase, expected] of [
+        ['更新画面を裏のタブで自動的に開きます', true],
+        [
+            '通知をクリックするか「更新画面を開く」を押すと、前面のタブで開きます',
+            true,
+        ],
+        ['更新画面を前面に開きます', false],
+    ])
+        assert.equal(text.includes(phrase), expected, phrase);
+});
 
 function fakeElement() {
     const listeners = {};
@@ -293,5 +310,9 @@ test('a popup remains usable after copy/check failures: retry, save settings and
     assert.equal(elements.channel.value, 'unsupported');
     await elements['open-update'].listeners.click();
     assert.deepEqual(browser.tabs, ['chrome://settings/help']);
+    // The user asked for the page, so its tab is selected.
+    assert.deepEqual(browser.tabCreateCalls, [
+        { url: 'chrome://settings/help', active: true },
+    ]);
     assert.equal(browser.closed, true);
 });

@@ -8,7 +8,6 @@ import {
     installNotifier,
     RETRY_ALARM_NAME,
     RETRY_DELAYS_MINUTES,
-    UPDATE_PAGE_URL,
 } from '../extension/notifier.mjs';
 import {
     chromeNavigator,
@@ -27,6 +26,11 @@ const measured = JSON.parse(
 );
 const start = new Date('2026-10-08T14:00:00.000Z');
 const HOUR = 3600000;
+// The expected tabs.create calls: the automatic open must not take the focus
+// from the tab in use, while an open requested by the user is selected.
+const UPDATE_PAGE_URL = 'chrome://settings/help';
+const BACKGROUND = { url: UPDATE_PAGE_URL, active: false };
+const FOREGROUND = { url: UPDATE_PAGE_URL, active: true };
 
 function setup({
     browser = createBrowserState(),
@@ -106,6 +110,7 @@ test('a failed notification is not stored as notified and is retried', async () 
     assert.equal(browser.storage.notifiedKey, undefined);
     assert.equal(browser.badge.text, '!');
     assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
     chrome.failNotifications = false;
     await notifier.check();
     assert.equal(browser.calls.notificationsCreate, 2);
@@ -114,6 +119,7 @@ test('a failed notification is not stored as notified and is retried', async () 
         'outdated:mac_arm64:155.0.8059.40',
     );
     assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
 });
 
 for (const existingAlarm of [false, true]) {
@@ -248,6 +254,10 @@ for (const key of ['notifiedKey', 'autoOpenedKey']) {
                 ? [UPDATE_PAGE_URL]
                 : [UPDATE_PAGE_URL, UPDATE_PAGE_URL],
         );
+        assert.deepEqual(
+            browser.tabCreateCalls,
+            key === 'notifiedKey' ? [BACKGROUND] : [BACKGROUND, BACKGROUND],
+        );
     });
 
     test(`CHECK_NOW responds ok when ${key} cannot be saved`, async (t) => {
@@ -277,6 +287,7 @@ for (const key of ['notifiedKey', 'autoOpenedKey']) {
         assert.equal(browser.storage[key], undefined);
         assert.equal(browser.notifications.length, 1);
         assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+        assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
     });
 }
 
@@ -554,10 +565,11 @@ test('clicking the notification opens the update page and clears it', async () =
     chrome.notifications.onClicked.fire(id);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL, UPDATE_PAGE_URL]);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND, FOREGROUND]);
     assert.deepEqual(browser.notifications, []);
 });
 
-test('a click that wakes the worker opens the page before the startup fetch finishes', async () => {
+test('a click that wakes the worker opens the page before the startup fetch finishes', async (t) => {
     const first = setup();
     await installNotifier(first.deps).ready;
     const id = first.browser.notifications[0].id;
@@ -577,16 +589,23 @@ test('a click that wakes the worker opens the page before the startup fetch fini
         ...second.deps,
         timeoutMs: 60000,
     });
+    // Unblock the fetch even if an assertion fails before release().
+    t.after(async () => {
+        release();
+        await ready;
+    });
     second.chrome.notifications.onClicked.fire(id);
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(second.fetchFn.calls.length, 1);
     assert.deepEqual(first.browser.tabs, [UPDATE_PAGE_URL, UPDATE_PAGE_URL]);
+    assert.deepEqual(first.browser.tabCreateCalls, [BACKGROUND, FOREGROUND]);
     assert.deepEqual(first.browser.notifications, []);
 
     release();
     await ready;
     // The same reference was already opened and notified: nothing repeats.
     assert.deepEqual(first.browser.tabs, [UPDATE_PAGE_URL, UPDATE_PAGE_URL]);
+    assert.deepEqual(first.browser.tabCreateCalls, [BACKGROUND, FOREGROUND]);
     assert.equal(first.browser.calls.notificationsCreate, 1);
 });
 
@@ -607,6 +626,7 @@ test('a click after Chrome reached the reference clears without opening the page
     await ready;
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(first.browser.tabs, [UPDATE_PAGE_URL]);
+    assert.deepEqual(first.browser.tabCreateCalls, [BACKGROUND]);
     assert.deepEqual(first.browser.notifications, []);
 });
 
@@ -631,6 +651,7 @@ test('an offline relaunch still below the reference keeps the red badge and noti
     // The notification still opens the update page.
     await notifier.handleNotificationClick(id);
     assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL, UPDATE_PAGE_URL]);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND, FOREGROUND]);
 });
 
 test('an unsupported platform shows no badge and does not fetch', async () => {
@@ -936,13 +957,70 @@ test('an OUTDATED result opens the update page once per reference version', asyn
     );
     await notifier.check();
     assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
     fetchFn.respond = jsonResponse(releases(['156.0.8078.12', 1]));
     await notifier.check();
     assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL, UPDATE_PAGE_URL]);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND, BACKGROUND]);
     assert.equal(
         browser.storage.autoOpenedKey,
         'outdated:mac_arm64:156.0.8078.12',
     );
+});
+
+test('the automatic open at startup stays in the background', async () => {
+    const { browser, deps } = setup();
+    await installNotifier(deps).ready;
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
+    assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+});
+
+for (const route of ['alarm', 'check now', 'settings']) {
+    test(`the automatic open after ${route} stays in the background`, async () => {
+        const { chrome, browser, nav, deps } = setup({
+            local: '155.0.8059.40',
+        });
+        await installNotifier(deps).ready;
+        assert.deepEqual(browser.tabCreateCalls, []);
+        nav.version = '154.0.8037.98';
+        if (route === 'alarm') {
+            chrome.alarms.onAlarm.fire({ name: ALARM_NAME });
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        } else {
+            const message =
+                route === 'settings'
+                    ? {
+                          type: 'SET_CHANNEL_CONFIRMATION',
+                          confirmation: 'stable',
+                      }
+                    : { type: 'CHECK_NOW' };
+            const response = await new Promise((resolve) => {
+                chrome.runtime.onMessage.fire(
+                    message,
+                    { id: chrome.runtime.id },
+                    resolve,
+                );
+            });
+            assert.equal(response.attempt.status, 'OUTDATED');
+        }
+        assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
+        assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+    });
+}
+
+test('a retry alarm that finds an update opens the page in the background', async () => {
+    const { chrome, browser, fetchFn, deps } = setup({
+        respond: new TypeError('offline'),
+    });
+    await installNotifier(deps).ready;
+    assert.equal(browser.storage.lastAttempt.status, 'ERROR');
+    assert.deepEqual(browser.tabCreateCalls, []);
+    fetchFn.respond = jsonResponse(measured);
+    chrome.alarms.onAlarm.fire({ name: RETRY_ALARM_NAME });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(browser.storage.lastAttempt.status, 'OUTDATED');
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
+    assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
 });
 
 test('a failed update page is not stored as opened and is retried without notifying again', async () => {
@@ -951,6 +1029,7 @@ test('a failed update page is not stored as opened and is retried without notify
     const notifier = createNotifier(deps);
     await notifier.check();
     assert.deepEqual(browser.tabs, []);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
     assert.equal(browser.storage.autoOpenedKey, undefined);
     assert.equal(
         browser.storage.notifiedKey,
@@ -959,6 +1038,7 @@ test('a failed update page is not stored as opened and is retried without notify
     chrome.failTabs = false;
     await notifier.check();
     assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND, BACKGROUND]);
     assert.equal(browser.calls.notificationsCreate, 1);
 });
 
@@ -969,6 +1049,7 @@ test('a version notified before this feature still opens the page once', async (
     await createNotifier(deps).check();
     assert.equal(browser.calls.notificationsCreate, 0);
     assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
 });
 
 test('up-to-date, failed and unsupported checks never open the update page', async () => {
@@ -982,6 +1063,7 @@ test('up-to-date, failed and unsupported checks never open the update page', asy
     await createNotifier(optedOut.deps).check();
     for (const { browser } of [upToDate, failed, optedOut]) {
         assert.deepEqual(browser.tabs, []);
+        assert.deepEqual(browser.tabCreateCalls, []);
         assert.equal(browser.storage.autoOpenedKey, undefined);
     }
 });
@@ -996,6 +1078,28 @@ test('restoring the display after a restart does not open the update page again'
     });
     await installNotifier(second.deps).ready;
     assert.deepEqual(first.browser.tabs, [UPDATE_PAGE_URL]);
+    assert.equal(first.browser.tabCreateCalls.length, 1);
+});
+
+test('restoring an outdated display without a saved open key never creates a tab', async (t) => {
+    const first = setup();
+    first.chrome.failTabs = true;
+    t.mock.method(console, 'warn', () => {});
+    await installNotifier(first.deps).ready;
+    const { browser } = first;
+    assert.equal(browser.storage.lastAttempt.status, 'OUTDATED');
+    assert.equal(browser.storage.autoOpenedKey, undefined);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
+
+    const second = setup({
+        browser,
+        clockAt: new Date(start.getTime() + HOUR),
+    });
+    await installNotifier(second.deps).ready;
+    assert.equal(second.fetchFn.calls.length, 0);
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND]);
+    assert.deepEqual(browser.tabs, []);
+    assert.equal(browser.storage.autoOpenedKey, undefined);
 });
 
 test('cold alarm wakes advance the retry schedule once per failure', async () => {
@@ -1134,10 +1238,10 @@ for (const outcome of ['updated', 'opt-out', 'no reference', 'new reference']) {
                 ? ['outdated:mac_arm64:156.0.0.1', 'unrelated']
                 : ['unrelated'];
         assert.deepEqual(remaining, expected);
-        const before = browser.tabs.length;
+        const before = browser.tabCreateCalls.length;
         chrome.notifications.onClicked.fire(oldId);
         await new Promise((resolve) => setImmediate(resolve));
-        assert.equal(browser.tabs.length, before);
+        assert.equal(browser.tabCreateCalls.length, before);
     });
 }
 
@@ -1150,7 +1254,7 @@ test('an opted-out relaunch refreshes the installed version without a fetch or n
     assert.equal(browser.storage.lastAttempt.status, 'UNSUPPORTED');
     assert.equal(fetchFn.calls.length, 0);
     assert.equal(browser.notifications.length, 0);
-    assert.equal(browser.tabs.length, 0);
+    assert.deepEqual(browser.tabCreateCalls, []);
 });
 
 test('a first check with no reference is fresh at startup but records no successful comparison', async () => {
@@ -1158,7 +1262,12 @@ test('a first check with no reference is fresh at startup but records no success
         respond: jsonResponse(releases()),
     });
     await createNotifier(deps).check();
+    assert.equal(browser.storage.lastAttempt.status, 'NO_REFERENCE');
+    assert.deepEqual(browser.tabCreateCalls, []);
     await createNotifier(deps).startup();
+    assert.deepEqual(browser.tabCreateCalls, []);
+    assert.deepEqual(browser.tabs, []);
+    assert.equal(browser.storage.autoOpenedKey, undefined);
     assert.equal(browser.storage.lastSuccess, null);
     assert.equal(fetchFn.calls.length, 1);
 });

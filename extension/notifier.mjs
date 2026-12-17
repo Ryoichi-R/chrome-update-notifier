@@ -147,7 +147,7 @@ export function createNotifier({
     // availability is decided by Chrome; relaunch remains a user action.
     async function autoOpenUpdatePage(autoOpen) {
         try {
-            await openUpdatePage();
+            await openUpdatePage({ background: true });
         } catch (error) {
             // Not stored as opened, so the next check tries again.
             console.warn('opening the update page failed', error);
@@ -363,8 +363,13 @@ export function createNotifier({
         }
     }
 
-    function openUpdatePage() {
-        return chrome.tabs.create({ url: UPDATE_PAGE_URL });
+    // The automatic open stays in the background: a page that takes the focus
+    // can be replaced by a bookmark click before Chrome starts the download.
+    function openUpdatePage({ background = false } = {}) {
+        return chrome.tabs.create({
+            url: UPDATE_PAGE_URL,
+            active: !background,
+        });
     }
 
     // True only when the running Chrome is known to be at or above the
