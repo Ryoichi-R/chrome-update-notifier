@@ -32,6 +32,8 @@ const UPDATE_PAGE_URL = 'chrome://settings/help';
 const BACKGROUND = { url: UPDATE_PAGE_URL, active: false };
 const FOREGROUND = { url: UPDATE_PAGE_URL, active: true };
 
+const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+
 function setup({
     browser = createBrowserState(),
     local = '154.0.8037.98',
@@ -608,6 +610,140 @@ test('a click that wakes the worker opens the page before the startup fetch fini
     assert.deepEqual(first.browser.tabCreateCalls, [BACKGROUND, FOREGROUND]);
     assert.equal(first.browser.calls.notificationsCreate, 1);
 });
+
+test('a click during a running check opens the page without waiting for the fetch', async (t) => {
+    const { chrome, browser, fetchFn, deps } = setup();
+    const { notifier, ready } = installNotifier({ ...deps, timeoutMs: 60000 });
+    await ready;
+    const id = browser.notifications[0].id;
+    let release;
+    fetchFn.gate = new Promise((resolve) => {
+        release = resolve;
+    });
+    const running = notifier.check();
+    t.after(async () => {
+        release();
+        await running;
+    });
+    await settle();
+    assert.equal(fetchFn.calls.length, 2);
+    chrome.notifications.onClicked.fire(id);
+    await settle();
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND, FOREGROUND]);
+    assert.deepEqual(browser.notifications, []);
+
+    release();
+    await running;
+    assert.deepEqual(browser.tabCreateCalls, [BACKGROUND, FOREGROUND]);
+    assert.equal(browser.calls.notificationsCreate, 1);
+});
+
+test('only a click focuses the window, and a failed focus still counts as opened', async (t) => {
+    const { chrome, browser, deps } = setup();
+    const notifier = createNotifier(deps);
+    await notifier.check();
+    assert.deepEqual(browser.focusCalls, []);
+    const id = browser.notifications[0].id;
+    await notifier.handleNotificationClick(id);
+    assert.deepEqual(browser.focusCalls, [{ windowId: 1, focused: true }]);
+
+    t.mock.method(console, 'warn', () => {});
+    chrome.failWindows = true;
+    browser.notifications.push({ id });
+    await notifier.handleNotificationClick(id);
+    assert.deepEqual(browser.tabCreateCalls, [
+        BACKGROUND,
+        FOREGROUND,
+        FOREGROUND,
+    ]);
+    assert.deepEqual(browser.windowCreateCalls, []);
+    assert.deepEqual(browser.notifications, []);
+});
+
+test('a click without a window opens one window and no second page', async (t) => {
+    t.mock.method(console, 'warn', () => {});
+    const { chrome, browser, deps } = setup();
+    browser.hasWindow = false;
+    await installNotifier(deps).ready;
+    assert.deepEqual(browser.tabs, []);
+    const id = browser.notifications[0].id;
+    chrome.notifications.onClicked.fire(id);
+    await settle();
+    assert.deepEqual(browser.windowCreateCalls, [
+        { url: UPDATE_PAGE_URL, focused: true },
+    ]);
+    // The new window raises onCreated; the page is already open there.
+    assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+    assert.equal(browser.storage.autoOpenedKey, id);
+    assert.deepEqual(browser.notifications, []);
+});
+
+test('a click that can open neither a tab nor a window keeps the notification', async () => {
+    const { chrome, browser, deps } = setup();
+    const notifier = createNotifier(deps);
+    await notifier.check();
+    const id = browser.notifications[0].id;
+    browser.hasWindow = false;
+    chrome.failWindows = true;
+    await assert.rejects(
+        notifier.handleNotificationClick(id),
+        /window creation failed/,
+    );
+    assert.equal(browser.notifications[0].id, id);
+});
+
+for (const worker of ['running', 'restarted']) {
+    test(`a page that had no window opens once with the next window (${worker} worker)`, async (t) => {
+        t.mock.method(console, 'warn', () => {});
+        const first = setup();
+        const { browser } = first;
+        browser.hasWindow = false;
+        await installNotifier(first.deps).ready;
+        assert.deepEqual(browser.tabs, []);
+        assert.equal(browser.storage.autoOpenedKey, undefined);
+
+        let { chrome } = first;
+        if (worker === 'restarted') {
+            const second = setup({ browser });
+            installNotifier(second.deps);
+            chrome = second.chrome;
+        }
+        browser.hasWindow = true;
+        chrome.windows.onCreated.fire({ id: 1, incognito: true });
+        await settle();
+        assert.deepEqual(browser.tabs, []);
+        chrome.windows.onCreated.fire({ id: 2, incognito: false });
+        chrome.windows.onCreated.fire({ id: 3, incognito: false });
+        await settle();
+        assert.deepEqual(browser.tabs, [UPDATE_PAGE_URL]);
+        assert.deepEqual(browser.tabCreateCalls, [BACKGROUND, BACKGROUND]);
+        assert.deepEqual(browser.focusCalls, []);
+        assert.equal(browser.calls.notificationsCreate, 1);
+    });
+}
+
+for (const state of ['updated', 'opt-out', 'failed check', 'already opened']) {
+    test(`a new window does not open the page after ${state}`, async (t) => {
+        t.mock.method(console, 'warn', () => {});
+        const { chrome, browser, nav, fetchFn, deps } = setup();
+        browser.hasWindow = state === 'already opened';
+        const { notifier, ready } = installNotifier(deps);
+        await ready;
+        const before = browser.tabCreateCalls.length;
+        // The running version can be newer than the stored result.
+        if (state === 'updated') nav.version = '155.0.8059.40';
+        if (state === 'opt-out')
+            await notifier.setChannelConfirmation('unsupported');
+        if (state === 'failed check') {
+            fetchFn.respond = new TypeError('offline');
+            await notifier.check();
+        }
+        browser.hasWindow = true;
+        chrome.windows.onCreated.fire({ id: 2, incognito: false });
+        await settle();
+        assert.equal(browser.tabCreateCalls.length, before);
+    });
+}
 
 test('a click after Chrome reached the reference clears without opening the page', async () => {
     const first = setup();

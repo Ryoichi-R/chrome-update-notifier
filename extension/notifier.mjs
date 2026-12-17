@@ -41,6 +41,9 @@ export function createNotifier({
 }) {
     let inFlight = null;
     let operationTail = Promise.resolve();
+    // Clicks run in their own order, never behind a check's network wait.
+    // Queued operations may wait for clicks, but clicks never wait for them.
+    let clickTail = Promise.resolve();
 
     // Restoration and checks both write the badge. Queue the entire operation,
     // including its storage read, so restoration cannot paint an old snapshot
@@ -153,13 +156,42 @@ export function createNotifier({
             console.warn('opening the update page failed', error);
             return false;
         }
+        return saveOpenedKey(autoOpen.key);
+    }
+
+    async function saveOpenedKey(key) {
         try {
-            await chrome.storage.local.set({ autoOpenedKey: autoOpen.key });
+            await chrome.storage.local.set({ autoOpenedKey: key });
         } catch {
             console.warn('saving the update page key failed');
             return false;
         }
         return true;
+    }
+
+    // A page that could not open because Chrome had no window (usual on a Mac)
+    // opens with the next window instead of the next 6-hour check.
+    function openPendingUpdatePage() {
+        return serialize(async () => {
+            await clickTail;
+            const { lastAttempt, channelConfirmation, ...stored } =
+                await chrome.storage.local.get([
+                    ...STORAGE_KEYS,
+                    'channelConfirmation',
+                ]);
+            if (
+                lastAttempt?.status !== 'OUTDATED' ||
+                normalizeChannel(channelConfirmation) !== 'stable'
+            )
+                return;
+            const { autoOpen } = decideDisplay({
+                ...stored,
+                attempt: lastAttempt,
+                now: clock(),
+            });
+            if (autoOpen && !(await reachedReference(lastAttempt.reference)))
+                await autoOpenUpdatePage(autoOpen);
+        });
     }
 
     async function getPlatformInfo() {
@@ -187,6 +219,7 @@ export function createNotifier({
             now: clock(),
             timeoutMs,
         });
+        await clickTail;
         const stored = await chrome.storage.local.get(STORAGE_KEYS);
         const decision = decideDisplay({
             attempt,
@@ -365,11 +398,29 @@ export function createNotifier({
 
     // The automatic open stays in the background: a page that takes the focus
     // can be replaced by a bookmark click before Chrome starts the download.
-    function openUpdatePage({ background = false } = {}) {
-        return chrome.tabs.create({
-            url: UPDATE_PAGE_URL,
-            active: !background,
-        });
+    // An open requested by the user must be visible: it also raises the window,
+    // which selecting a tab does not do, or creates one if Chrome has none.
+    async function openUpdatePage({ background = false } = {}) {
+        let tab;
+        try {
+            tab = await chrome.tabs.create({
+                url: UPDATE_PAGE_URL,
+                active: !background,
+            });
+        } catch (error) {
+            if (background) throw error;
+            await chrome.windows.create({
+                url: UPDATE_PAGE_URL,
+                focused: true,
+            });
+            return;
+        }
+        if (background) return;
+        try {
+            await chrome.windows.update(tab.windowId, { focused: true });
+        } catch {
+            console.warn('focusing the update page window failed');
+        }
     }
 
     // True only when the running Chrome is known to be at or above the
@@ -386,17 +437,22 @@ export function createNotifier({
         );
     }
 
-    // Decided from the stored result and the local version, without waiting
-    // for a network check: a click that wakes the worker must not wait for
-    // the startup fetch (up to its timeout) before the page opens.
+    // Decided from the stored result and the local version, outside the check
+    // queue: a click must not wait for a fetch (up to its timeout), whether the
+    // check started before the click or with the worker it woke.
     function handleNotificationClick(id) {
-        return serialize(async () => {
-            const { lastAttempt, lastSuccess, channelConfirmation } =
-                await chrome.storage.local.get([
-                    'lastAttempt',
-                    'lastSuccess',
-                    'channelConfirmation',
-                ]);
+        const result = clickTail.then(async () => {
+            const {
+                lastAttempt,
+                lastSuccess,
+                autoOpenedKey,
+                channelConfirmation,
+            } = await chrome.storage.local.get([
+                'lastAttempt',
+                'lastSuccess',
+                'autoOpenedKey',
+                'channelConfirmation',
+            ]);
             if (
                 lastAttempt &&
                 normalizeChannel(channelConfirmation) === 'stable'
@@ -409,11 +465,16 @@ export function createNotifier({
                 if (
                     id === activeNotificationId(decision) &&
                     !(await reachedReference(decision.lastSuccess.reference))
-                )
+                ) {
                     await openUpdatePage();
+                    // The automatic open need not repeat this page.
+                    if (autoOpenedKey !== id) await saveOpenedKey(id);
+                }
             }
             await clearNotification(id);
         });
+        clickTail = result.catch(() => {});
+        return result;
     }
 
     return {
@@ -423,6 +484,7 @@ export function createNotifier({
         checkIfNeeded,
         startup,
         openUpdatePage,
+        openPendingUpdatePage,
         handleNotificationClick,
         setChannelConfirmation,
     };
@@ -451,13 +513,21 @@ export function installNotifier(deps) {
     });
     chrome.notifications.onClicked.addListener((notificationId) => {
         if (!notificationId.startsWith('outdated:')) return;
-        // Startup has already queued its restoration and decision, so the
-        // click runs after them but before any startup network check.
         startOnce();
         notifier
             .handleNotificationClick(notificationId)
             .catch(() => console.warn('handling notification click failed'));
     });
+    chrome.windows.onCreated.addListener(
+        (window) => {
+            if (window.incognito) return;
+            // A startup check may open the page itself or change the result.
+            startOnce()
+                .then(() => notifier.openPendingUpdatePage())
+                .catch(() => console.warn('opening the pending page failed'));
+        },
+        { windowTypes: ['normal'] },
+    );
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (sender?.id !== chrome.runtime.id) return false;
         let operation;

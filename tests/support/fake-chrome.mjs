@@ -29,6 +29,10 @@ export function createBrowserState({ channelConfirmation } = {}) {
         notifications: [],
         tabs: [],
         tabCreateCalls: [],
+        // Set to false for a running Chrome whose windows are all closed.
+        hasWindow: true,
+        windowCreateCalls: [],
+        focusCalls: [],
         calls: { alarmsCreate: 0, notificationsCreate: 0 },
     };
 }
@@ -38,6 +42,7 @@ export function createFakeChrome({
     platformInfo = { os: 'mac', arch: 'arm64' },
     failNotifications = false,
     failTabs = false,
+    failWindows = false,
 } = {}) {
     const clone = (value) =>
         value === undefined ? undefined : structuredClone(value);
@@ -45,6 +50,7 @@ export function createFakeChrome({
         browser,
         failNotifications,
         failTabs,
+        failWindows,
         runtime: {
             id: 'fake-extension-id',
             getManifest: () => clone(manifest),
@@ -146,9 +152,28 @@ export function createFakeChrome({
             async create({ url, active = true }) {
                 browser.tabCreateCalls.push({ url, active });
                 if (fake.failTabs) throw new Error('tab creation failed');
+                if (!browser.hasWindow) throw new Error('No current window');
                 browser.tabs.push(url);
-                return { id: browser.tabs.length };
+                return { id: browser.tabs.length, windowId: 1 };
             },
+        },
+        windows: {
+            // Like Chrome, the event can arrive before the promise settles.
+            async create({ url, focused }) {
+                browser.windowCreateCalls.push({ url, focused });
+                if (fake.failWindows) throw new Error('window creation failed');
+                browser.hasWindow = true;
+                browser.tabs.push(url);
+                fake.windows.onCreated.fire({ id: 2, incognito: false });
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                return { id: 2 };
+            },
+            async update(windowId, info) {
+                browser.focusCalls.push({ windowId, ...info });
+                if (fake.failWindows) throw new Error('window update failed');
+                return { id: windowId };
+            },
+            onCreated: createEvent(),
         },
     };
     return fake;
